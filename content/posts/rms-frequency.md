@@ -53,6 +53,22 @@ The figure below shows a comparison of generator speed (blue), measured frequenc
 
 The observations are based on a simple generator-load system and could be validated further for weak grids, converter-dominated systems, and large disturbances.
 
+## Actual use case in RMS simulations
+
+The test presented above uses angle extraction from the instantaneous voltage. Therefore, it is also of interest to evaluate the approach for RMS-only simulations (without time-domain waveforms). The figure below demonstrates such a comparison: 
+ - The reference simulation (the blue curve) is performed in DIgSILENT PowerFactory for a similar discrete event as above - the load supplied by the generator is increased twice.
+ - The above-mentioned positive-sequence dynamic RMS power system simulator outputs the generator terminal voltage angle. It is post-processed (the red curve) for two cases:
+     - the left plot: the frequency is calculated by applying a filtered derivative to the angle signal with a time constant of 20 ms (simulation time step is 10 ms). 
+     - the right plot: the frequency is calculated in the same way, but a rate-of-change-of-frequency (ROCOF) limit of 1 Hz/s is additionally applied and the new sample $f_k$ is calculated from the previous $f_{k-1}$ as $f_k=f_{k-1}\pm0.01\cdot\text{min}(1,|r_f|)$, where $r_f$ is the ROCOF, obtained by applying an additional filtered derivative with a time constant of 50 ms to the frequency signal. 
+ 
+![frms](/images/rms-frequency/frms.jpg)  
+*Figure 4: Comparison of simulated and phasor-based post-processed frequency signals.*
+
+As can be seen, limiting the ROCOF improves the estimation of the frequency nadir, yet filtering leads to a delayed response. For reference, the figure below shows the angle deviation during the event. A noticeable jump occurs at 1 s, causing the spike in the derived frequency; therefore, filtering is applied.
+
+![angle](/images/rms-frequency/angle.jpg)  
+*Figure 5: Simulated voltage phasor angle.*
+
 ## Conclusion
 
 The short answer to the question posed in the title is: it is in phasor angle.
