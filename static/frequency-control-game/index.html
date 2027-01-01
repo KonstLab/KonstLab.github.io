@@ -1,0 +1,562 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Frequency Control Game</title>
+
+  <style>
+    body {
+      max-width: 900px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      font: 1rem/1.5 system-ui, sans-serif;
+      color: #172033;
+      background: #f7f9fc;
+    }
+
+    h1, h2 {
+      line-height: 1.2;
+    }
+
+    #simulator-controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 1rem;
+      padding: 1rem;
+      border: 1px solid #ccd5e2;
+      border-radius: 0.75rem;
+      background: white;
+    }
+
+    #simulator-controls label {
+      display: grid;
+      gap: 0.35rem;
+      font-weight: 600;
+    }
+
+    #simulator-controls button {
+      justify-self: start;
+      padding: 0.65rem 1rem;
+      border: 0;
+      border-radius: 0.4rem;
+      color: white;
+      background: #175cd3;
+      font: inherit;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    #simulator-controls button:hover {
+      background: #1249a8;
+    }
+
+    #simulator-controls button:focus-visible,
+    #simulator-controls input:focus-visible {
+      outline: 3px solid #84adff;
+      outline-offset: 2px;
+    }
+
+    #response-chart {
+      display: block;
+      width: 100%;
+      height: 360px;
+      margin-top: 1rem;
+      border: 1px solid #ccd5e2;
+      border-radius: 0.75rem;
+      background: white;
+    }
+
+    #status {
+      min-height: 1.5em;
+    }
+
+    .button-row {
+      display: flex;
+      gap: 0.75rem;
+      align-items: center;
+    }
+
+    #stop-simulation {
+      background: #b42318;
+    }
+
+    #stop-simulation:hover {
+      background: #912018;
+    }
+
+    #simulator-controls input[type="range"] {
+      box-sizing: border-box;
+      width: 100%;
+      accent-color: #175cd3;
+    }
+
+  </style>
+</head>
+<body>
+  <h1>Frequency Control Game</h1>
+
+  <form id="simulator-controls">
+
+    <label>
+      Proportional gain
+      <input id="Kp-slider" name="Kp" type="range" min="0" max="200" step="0.1" value="1">
+      <output id="Kp-value" for="Kp-slider">1.0</output>
+    </label>
+
+    <label>
+      Integral gain
+      <input id="Ki-slider" name="Ki" type="range" min="0" max="200" step="0.1" value="50">
+      <output id="Ki-value" for="Ki-slider">50.0</output>
+    </label>
+
+    <label>
+      Reference power
+      <input id="Pref-slider" name="Pref" type="range" min="0" max="1" step="0.01" value="0">
+      <output id="Pref-value" for="Pref-slider">0.00</output>
+    </label>
+
+    <div class="button-row">
+      <button id="start-simulation" type="button">Start</button>
+      <button id="stop-simulation" type="button" disabled>Stop</button>
+    </div>
+  
+  </form>
+
+  <section aria-live="polite">
+    <h2>Frequency response</h2>
+    <p id="status">Run the simulation.</p>
+    <canvas
+      id="response-chart"
+      role="img"
+      aria-label="Frequency response chart will appear after running the simulation">
+    </canvas>
+  </section>
+
+<script>
+  const dt = 0.01;
+  const H = 1.5;
+  const D = 0.04;
+  const T = 0.05;
+  const stepsPerFrame = 10;
+  const plotWindowSeconds = 10;
+  const plotWindowSteps = Math.round(plotWindowSeconds / dt);
+  const redrawIntervalMs = 100;
+
+  const form = document.querySelector("#simulator-controls");
+  const canvas = document.querySelector("#response-chart");
+  const status = document.querySelector("#status");
+  const startButton = document.querySelector("#start-simulation");
+  const stopButton = document.querySelector("#stop-simulation");
+  const kpSlider = document.querySelector("#Kp-slider");
+  const kiSlider = document.querySelector("#Ki-slider");
+  const kpValue = document.querySelector("#Kp-value");
+  const kiValue = document.querySelector("#Ki-value");
+  const prefSlider = document.querySelector("#Pref-slider");
+  const prefValue = document.querySelector("#Pref-value");
+
+  const bestScoreKey = "frequency-control-game-best-score";
+  const scoreWarmupSteps = Math.round(2 / dt);
+
+  const savedBestScore = localStorage.getItem(bestScoreKey);
+  let bestScore = savedBestScore === null ? null : Number(savedBestScore);
+  if (bestScore !== null && !Number.isFinite(bestScore)) {
+    bestScore = null;
+  }
+
+  let totalAbsoluteError = 0;
+  let scoreElapsed = 0;
+  let finalScore = null;
+
+  let x1 = 1;
+  let x2 = 0;
+  let x3 = 0;
+
+  let P = 0;
+  let Pref = 0;
+  let Kp = 1;
+  let Ki = 50;
+
+  let randomValue = null;
+  let nextLoadChangeStep = 0;
+  let sweepStep = 0;
+  let totalSteps = 0;
+  let times = [0];
+  let speeds = [x1];
+  let running = false;
+  let faulted = false;
+  let timerId = null;
+
+  function readNumber(name) {
+    const field = form.elements.namedItem(name);
+    if (!field || field.value.trim() === "") {
+      return NaN;
+    }
+
+    const value = Number(field.value);
+    return Number.isFinite(value) ? value : NaN;
+  }
+
+  function getCurrentScore() {
+    if (totalSteps < scoreWarmupSteps) {
+      return null;
+    }
+
+    const meanAbsoluteError = totalAbsoluteError / scoreElapsed;
+    return Math.max(0, Math.min(1, 1 - meanAbsoluteError / 0.015));
+  }
+
+  function formatScore(score) {
+    return score === null ? "—" : score.toFixed(2);
+  }
+
+  function updateBestScore(score) {
+    if (score === null) {
+      return;
+    }
+
+    if (bestScore === null || score > bestScore) {
+      bestScore = score;
+      localStorage.setItem(bestScoreKey, score.toFixed(6));
+    }
+  }
+
+  function updateRunningStatus() {
+    status.textContent =
+      `Elapsed: ${(totalSteps * dt).toFixed(1)} s | ` +
+      `Score: ${formatScore(getCurrentScore())} | ` +
+      `Best: ${formatScore(bestScore)}`;
+  }
+
+  function createSeededRandom(seed) {
+    let state = seed >>> 0;
+
+    return function () {
+      state += 0x6D2B79F5;
+      let value = state;
+      value = Math.imul(value ^ (value >>> 15), value | 1);
+      value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+      return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function scheduleNextLoadChange() {
+    const intervalSeconds = 2 + randomValue() * 3;
+    nextLoadChangeStep = totalSteps + Math.round(intervalSeconds / dt);
+  }
+
+  function setControlsForRun() {
+    startButton.disabled = running || faulted;
+    stopButton.disabled = !running && !faulted;
+
+    for (const field of form.querySelectorAll("input")) {
+      field.disabled = running && !["Pref", "Kp", "Ki"].includes(field.name);
+    }
+  }
+
+  function startSimulation() {
+    if (running || faulted) {
+      return;
+    }
+
+    const newPref = readNumber("Pref");
+    const newKp = readNumber("Kp");
+    const newKi = readNumber("Ki");
+
+    Pref = newPref;
+    Kp = newKp;
+    Ki = newKi;
+
+    randomValue = createSeededRandom(Date.now());
+    P = randomValue();
+
+    sweepStep = 0;
+    totalSteps = 0;
+    nextLoadChangeStep = 0;
+    totalAbsoluteError = 0;
+    scoreElapsed = 0;
+    finalScore = null;
+    times = [0];
+    speeds = [x1];
+    scheduleNextLoadChange();
+
+    running = true;
+    setControlsForRun();
+    updateRunningStatus();
+    drawResponse(times, speeds);
+
+    timerId = window.setInterval(runFrame, redrawIntervalMs);
+  }
+
+  function stopSimulation() {
+    if (timerId !== null) {
+      window.clearInterval(timerId);
+      timerId = null;
+    }
+
+    running = false;
+    faulted = false;
+    randomValue = null;
+    nextLoadChangeStep = 0;
+
+    x1 = 1;
+    x2 = 0;
+    x3 = 0;
+    P = 0;
+
+    const stoppedElapsed = totalSteps * dt;
+    finalScore = getCurrentScore();
+    updateBestScore(finalScore);
+
+    sweepStep = 0;
+    totalSteps = 0;
+    times = [0];
+    speeds = [x1];
+
+    setControlsForRun();
+    drawResponse(times, speeds);
+    status.textContent =
+      `Stopped at ${stoppedElapsed.toFixed(1)} s | ` +
+      `Score: ${formatScore(finalScore)} | Best: ${formatScore(bestScore)}`;
+  }
+
+  function advanceOneStep() {
+    const enteredKp = readNumber("Kp");
+    const enteredKi = readNumber("Ki");
+    const enteredPref = readNumber("Pref");
+    if (Number.isFinite(enteredKp)) {
+      Kp = enteredKp;
+    }
+    if (Number.isFinite(enteredKi)) {
+      Ki = enteredKi;
+    }
+    if (Number.isFinite(enteredPref)) {
+      Pref = enteredPref;
+    }
+
+    // Change the hidden active load at the scheduled random interval.
+    if (totalSteps >= nextLoadChangeStep) {
+      P = randomValue();
+      scheduleNextLoadChange();
+    }
+
+    if (x1 <= 0) {
+      stopOnFailure("Simulation stopped because generator speed reached zero.");
+      return false;
+    }
+
+    const e = 1 - x1 + D * (Pref - x3);
+    const y = x2 + Kp * e;
+
+    const dx1 = (x3 - P) / (2 * x1 * H);
+    const dx2 = Ki * e;
+    const dx3 = (y - x3) / T;
+
+    const nextX1 = x1 + dt * dx1;
+    const nextX2 = x2 + dt * dx2;
+    const nextX3 = x3 + dt * dx3;
+
+    if (![nextX1, nextX2, nextX3].every(Number.isFinite)) {
+      stopOnFailure("Simulation stopped because the state became non-finite.");
+      return false;
+    }
+
+    if (nextX1 <= 0) {
+      stopOnFailure("Simulation stopped because generator speed reached zero.");
+      return false;
+    }
+
+    x1 = nextX1;
+    x2 = nextX2;
+    x3 = nextX3;
+    totalSteps += 1;
+
+    totalAbsoluteError += Math.abs(1 - x1) * dt;
+    scoreElapsed += dt;
+
+    // Clear the graph trace every 10 seconds; keep model states running.
+    if (sweepStep >= plotWindowSteps) {
+      sweepStep = 0;
+      times = [0];
+      speeds = [x1];
+    }
+
+    sweepStep += 1;
+    times.push(sweepStep * dt);
+    speeds.push(x1);
+
+    return true;
+  }
+
+  function runFrame() {
+    for (let i = 0; i < stepsPerFrame && running; i += 1) {
+      if (!advanceOneStep()) {
+        break;
+      }
+    }
+
+    drawResponse(times, speeds);
+
+    if (running) {
+      updateRunningStatus();
+    }
+  }
+
+  function stopOnFailure(message) {
+    if (timerId !== null) {
+      window.clearInterval(timerId);
+      timerId = null;
+    }
+
+    running = false;
+    faulted = true;
+    setControlsForRun();
+
+    status.textContent =`${message} Press Stop to reset.`;
+  }
+
+  function drawResponse(plotTimes, plotSpeeds) {
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+
+    if (width <= 0 || height <= 0) {
+      return;
+    }
+
+    const pixelRatio = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * pixelRatio);
+    canvas.height = Math.round(height * pixelRatio);
+
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    const left = 62;
+    const right = width - 18;
+    const top = 18;
+    const bottom = height - 42;
+
+    const minSpeed = Math.min(1, ...plotSpeeds);
+    const maxSpeed = Math.max(1, ...plotSpeeds);
+    const padding = Math.max((maxSpeed - minSpeed) * 0.1, 0.05);
+    const yMin = minSpeed - padding;
+    const yMax = maxSpeed + padding;
+
+    const x = (time) =>
+      left + (time / plotWindowSeconds) * (right - left);
+    const y = (speed) =>
+      bottom - ((speed - yMin) / (yMax - yMin)) * (bottom - top);
+
+    ctx.font = "12px system-ui, sans-serif";
+
+    for (let i = 0; i <= 4; i += 1) {
+      const fraction = i / 4;
+      const gridY = top + fraction * (bottom - top);
+      const gridX = left + fraction * (right - left);
+      const speedValue = yMax - fraction * (yMax - yMin);
+      const timeValue = fraction * plotWindowSeconds;
+
+      ctx.strokeStyle = "#e4e7ec";
+      ctx.lineWidth = 1;
+
+      ctx.beginPath();
+      ctx.moveTo(left, gridY);
+      ctx.lineTo(right, gridY);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(gridX, top);
+      ctx.lineTo(gridX, bottom);
+      ctx.stroke();
+
+      ctx.fillStyle = "#344054";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      ctx.fillText(speedValue.toFixed(3), left - 8, gridY);
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      ctx.fillText(timeValue.toFixed(1), gridX, bottom + 6);
+    }
+
+    ctx.strokeStyle = "#667085";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(left, top);
+    ctx.lineTo(left, bottom);
+    ctx.lineTo(right, bottom);
+    ctx.stroke();
+
+    const targetY = y(1);
+    ctx.save();
+    ctx.setLineDash([6, 4]);
+    ctx.strokeStyle = "#d92d20";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(left, targetY);
+    ctx.lineTo(right, targetY);
+    ctx.stroke();
+
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#d92d20";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "bottom";
+    ctx.fillText("Target: 1.0 [p.u.]", right - 4, targetY - 4);
+    ctx.restore();
+
+    ctx.strokeStyle = "#175cd3";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+
+    for (let i = 0; i < plotTimes.length; i += 1) {
+      const pointX = x(plotTimes[i]);
+      const pointY = y(plotSpeeds[i]);
+
+      if (i === 0) {
+        ctx.moveTo(pointX, pointY);
+      } else {
+        ctx.lineTo(pointX, pointY);
+      }
+    }
+
+    ctx.stroke();
+
+    ctx.fillStyle = "#344054";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.fillText("Time within sweep [s]", (left + right) / 2, bottom + 20);
+
+    ctx.save();
+    ctx.translate(16, (top + bottom) / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("Frequency [p.u.]", 0, 0);
+    ctx.restore();
+  }
+
+  kpSlider.addEventListener("input", () => {
+    kpValue.textContent = Number(kpSlider.value).toFixed(1);
+  });
+
+  kiSlider.addEventListener("input", () => {
+    kiValue.textContent = Number(kiSlider.value).toFixed(1);
+  });
+
+  prefSlider.addEventListener("input", () => {
+    prefValue.textContent = Number(prefSlider.value).toFixed(2);
+  });
+
+  startButton.addEventListener("click", startSimulation);
+  stopButton.addEventListener("click", stopSimulation);
+
+  window.addEventListener("resize", () => {
+    drawResponse(times, speeds);
+  });
+
+  setControlsForRun();
+  drawResponse(times, speeds);
+</script>
+
+</body>
+</html>
